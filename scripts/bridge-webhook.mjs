@@ -29,6 +29,164 @@ const VERIFICATION_TOKEN = process.env.LARK_VERIFICATION_TOKEN || '';
 const ENCRYPT_KEY = process.env.LARK_ENCRYPT_KEY || '';
 const OWNER_USER_ID = process.env.LARK_OWNER_USER_ID || 'tx'; // TX's user_id
 const ENABLE_REACTION = process.env.LARK_ENABLE_REACTION === 'true'; // Default: false
+const BATCH_WINDOW_MS = Number(process.env.LARK_BATCH_WINDOW_MS || 1000); // Batch time window
+const MAX_BATCH_SIZE = Number(process.env.LARK_MAX_BATCH_SIZE || 5); // Max messages per batch
+
+// ─── Message Queue & Batch Processing ────────────────────────────
+
+class MessageQueue {
+  constructor() {
+    this.queues = new Map(); // sessionKey -> { messages: [], timer: null, processing: false }
+  }
+
+  add(sessionKey, messageData) {
+    if (!this.queues.has(sessionKey)) {
+      this.queues.set(sessionKey, {
+        messages: [],
+        timer: null,
+        processing: false
+      });
+    }
+
+    const queue = this.queues.get(sessionKey);
+    queue.messages.push(messageData);
+
+    console.log(`[QUEUE] Added message to ${sessionKey}, queue size: ${queue.messages.length}`);
+
+    // Clear existing timer
+    if (queue.timer) {
+      clearTimeout(queue.timer);
+    }
+
+    // Process immediately if batch is full
+    if (queue.messages.length >= MAX_BATCH_SIZE) {
+      console.log(`[QUEUE] Batch full (${MAX_BATCH_SIZE}), processing immediately`);
+      this.processBatch(sessionKey);
+    } else {
+      // Set timer to process after window
+      queue.timer = setTimeout(() => {
+        this.processBatch(sessionKey);
+      }, BATCH_WINDOW_MS);
+    }
+  }
+
+  async processBatch(sessionKey) {
+    const queue = this.queues.get(sessionKey);
+    if (!queue || queue.processing || queue.messages.length === 0) {
+      return;
+    }
+
+    queue.processing = true;
+    const batch = [...queue.messages];
+    queue.messages = [];
+    if (queue.timer) {
+      clearTimeout(queue.timer);
+      queue.timer = null;
+    }
+
+    console.log(`[QUEUE] Processing batch for ${sessionKey}, ${batch.length} messages`);
+
+    try {
+      await processBatchedMessages(sessionKey, batch);
+    } catch (e) {
+      console.error(`[QUEUE] Error processing batch:`, e.message);
+    } finally {
+      queue.processing = false;
+
+      // Process next batch if more messages arrived
+      if (queue.messages.length > 0) {
+        console.log(`[QUEUE] More messages queued, scheduling next batch`);
+        queue.timer = setTimeout(() => {
+          this.processBatch(sessionKey);
+        }, BATCH_WINDOW_MS);
+      }
+    }
+  }
+}
+
+const messageQueue = new MessageQueue();
+
+// ─── Batch Message Processor ─────────────────────────────────────
+
+async function processBatchedMessages(sessionKey, batch) {
+  if (batch.length === 0) return;
+
+  // Combine messages into one
+  const combinedMessage = batch.length === 1
+    ? batch[0].text
+    : batch.map(msg => {
+        const prefix = msg.chatType === 'group' ? msg.senderLabel : '';
+        const timestamp = new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+        return prefix
+          ? `[${timestamp}] ${prefix}: ${msg.text}`
+          : `[${timestamp}] ${msg.text}`;
+      }).join('\n');
+
+  // Collect all attachments
+  const allAttachments = batch.flatMap(msg => msg.attachments || []);
+
+  console.log(`[BATCH] Combined ${batch.length} messages into one (${combinedMessage.length} chars, ${allAttachments.length} attachments)`);
+  console.log(`[BATCH] Preview: ${combinedMessage.substring(0, 100)}...`);
+
+  let reply = '';
+  try {
+    reply = await askOpenClaw({
+      message: combinedMessage,
+      attachments: allAttachments,
+      sessionKey
+    });
+    console.log('[BATCH] Got reply:', reply ? reply.substring(0, 100) : '(empty)');
+  } catch (e) {
+    reply = `(System error) ${e?.message || String(e)}`;
+    console.error('[BATCH] askOpenClaw failed:', e.message);
+  }
+
+  // Check if we should send reply
+  if (!reply || reply === 'NO_REPLY' || reply === 'HEARTBEAT_OK') {
+    console.log('[BATCH] Not sending reply (NO_REPLY/HEARTBEAT_OK/empty)');
+    return;
+  }
+
+  // Send reply to the last message in batch
+  const lastMsg = batch[batch.length - 1];
+  try {
+    console.log(`[BATCH] Sending reply to last message: ${lastMsg.messageId}`);
+
+    const replyData = {
+      msg_type: 'text',
+      content: JSON.stringify({ text: reply })
+    };
+
+    // Smart thread decision:
+    // 1. If already in a thread → continue in thread
+    // 2. If not in thread, not replying to a message, and is a "new topic" → create thread
+    // 3. Otherwise → simple reply
+    
+    const originalText = lastMsg.originalText || lastMsg.text;
+    
+    if (lastMsg.threadId) {
+      // Already in thread, continue the thread
+      replyData.reply_in_thread = true;
+      console.log('[THREAD] Continuing existing thread:', lastMsg.threadId);
+    } else if (!lastMsg.rootId && !lastMsg.parentId && isNewTopic(originalText)) {
+      // Not in thread, not a reply, and is a new topic → create new thread
+      replyData.reply_in_thread = true;
+      console.log('[THREAD] Creating new thread for new topic (text preview:', originalText.substring(0, 50), ')');
+    } else {
+      // Simple reply without thread
+      console.log('[THREAD] Simple reply (no thread)');
+    }
+
+    const result = await client.im.v1.message.reply({
+      path: { message_id: lastMsg.messageId },
+      data: replyData
+    });
+
+    console.log('[BATCH] Reply sent:', result?.data?.message_id);
+  } catch (e) {
+    console.error('[BATCH] Failed to send reply:', e.message, e.response?.data || '');
+  }
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────
 
@@ -299,7 +457,7 @@ async function askOpenClaw({ message, attachments, sessionKey, rawEvent }) {
 
       if (msg.type === 'res' && msg.id === 'connect') {
         if (!msg.ok) { close(); reject(new Error(msg.error?.message || 'connect failed')); return; }
-        
+
         // Build agent params
         const agentParams = {
           message,  // Must be a string
@@ -308,14 +466,14 @@ async function askOpenClaw({ message, attachments, sessionKey, rawEvent }) {
           deliver: false,
           idempotencyKey: uuid(),
         };
-        
+
         // Add attachments if present (for images)
         if (attachments && attachments.length > 0) {
           agentParams.attachments = attachments;
         }
-        
+
         // Note: Gateway doesn't support metadata field, removed for compatibility
-        
+
         ws.send(JSON.stringify({
           type: 'req',
           id: 'agent',
@@ -364,6 +522,33 @@ function shouldRespondInGroup(text, mentions) {
   return false;
 }
 
+// ─── New Topic Detection ─────────────────────────────────────────
+
+function isNewTopic(text) {
+  // Criteria for "new topic" that should start a thread:
+  
+  // 1. Long message (>150 chars) - likely a detailed question or request
+  if (text.length > 150) return true;
+  
+  // 2. Contains question marker
+  if (/[？?]/.test(text)) return true;
+  
+  // 3. Contains code block
+  if (/```/.test(text)) return true;
+  
+  // 4. Contains URL/link
+  if (/https?:\/\//.test(text)) return true;
+  
+  // 5. Starts with request/task keywords
+  if (/^(帮我|帮忙|请|麻烦|能否|可以|需要|想要|help me|please|could you|can you)/i.test(text)) return true;
+  
+  // 6. Action verbs (analysis, summarize, write, etc.)
+  const actionVerbs = ['分析', '总结', '解释', '写', '改', '修', '查', '排查', '对比', '翻译', '生成', '创建'];
+  if (actionVerbs.some(v => text.includes(v))) return true;
+  
+  return false;
+}
+
 // ─── Message handler ─────────────────────────────────────────────
 
 async function handleMessageEvent(event) {
@@ -381,9 +566,16 @@ async function handleMessageEvent(event) {
     // Extract sender information
     const senderOpenId = sender?.sender_id?.open_id || 'unknown';
     const senderUserId = sender?.sender_id?.user_id || '';
+    const senderType = sender?.sender_type || '';
 
     if (!chatId) return;
     if (isDuplicate(messageId)) return;
+
+    // IMPORTANT: Ignore messages sent by the bot itself to prevent infinite loops
+    if (senderType === 'app' || senderOpenId === APP_ID) {
+      console.log('[SKIP] Ignoring message from bot itself:', messageId);
+      return;
+    }
 
     const threadInfo = threadId ? ` thread:${threadId.slice(0, 8)}` : '';
     console.log('[MSG]', messageType, messageId, 'from', senderOpenId, threadInfo);
@@ -484,73 +676,26 @@ async function handleMessageEvent(event) {
     }));
 
     const threadLabel = rootId ? ' [in-thread]' : '';
-    console.log('[SEND]', chatType, userInfo.isOwner ? '(TX)' : `(${userInfo.name})`, 'text:', messageText.substring(0, 50), 'attachments:', attachments.length, threadLabel);
+    console.log('[MSG_DATA]', chatType, userInfo.isOwner ? '(TX)' : `(${userInfo.name})`, 'text:', messageText.substring(0, 50), 'attachments:', attachments.length, threadLabel);
     console.log('[SESSION]', sessionKey);
 
-    // Process asynchronously
-    setImmediate(async () => {
-      let reply = '';
-      try {
-        console.log('[OPENCLAW] Calling askOpenClaw for session:', sessionKey);
-        reply = await askOpenClaw({ message: messageText, attachments, sessionKey });
-        console.log('[OPENCLAW] Got reply:', reply ? reply.substring(0, 100) : '(empty)');
-      } catch (e) {
-        reply = `(System error) ${e?.message || String(e)}`;
-        console.error('[ERROR] askOpenClaw failed:', e.message);
-      }
+    // Add to message queue for batch processing
+    const senderLabel = chatType === 'group'
+      ? (userInfo.isOwner ? 'TX' : (userInfo.userId || userInfo.name))
+      : '';
 
-      console.log('[CHECK] Reply check - empty?', !reply, 'NO_REPLY?', reply === 'NO_REPLY', 'HEARTBEAT?', reply === 'HEARTBEAT_OK');
-      if (!reply || reply === 'NO_REPLY' || reply === 'HEARTBEAT_OK') {
-        console.log('[SKIP] Not sending reply due to empty/NO_REPLY/HEARTBEAT_OK');
-        return;
-      }
-
-      console.log('[SENDING] Proceeding to send reply...');
-      try {
-        console.log('[REPLY_DEBUG] chatId:', chatId, 'messageId:', messageId, 'threadId:', threadId);
-
-        let result;
-
-        // Always reply to current message, use reply_in_thread flag only if message is in a thread
-        if (messageId) {
-          const replyData = {
-            msg_type: 'text',
-            content: JSON.stringify({ text: reply })
-          };
-
-          // Only use reply_in_thread if the incoming message has a thread_id (is in a thread)
-          if (threadId) {
-            console.log('[REPLY_THREAD] Replying in thread - message:', messageId, 'threadId:', threadId);
-            replyData.reply_in_thread = true;
-          } else {
-            console.log('[REPLY_TO_MSG] Replying to message (not in thread):', messageId);
-          }
-
-          result = await client.im.v1.message.reply({
-            path: { message_id: messageId },
-            data: replyData
-          });
-        } else {
-          // New message without reply
-          console.log('[REPLY_MAIN] Sending new message to chat');
-          result = await client.im.v1.message.create({
-            params: { receive_id_type: 'chat_id' },
-            data: {
-              receive_id: chatId,
-              msg_type: 'text',
-              content: JSON.stringify({ text: reply })
-            }
-          });
-        }
-
-        console.log('[REPLY_SUCCESS] Message sent:', result?.data?.message_id);
-        console.log('[REPLY_RESULT]', JSON.stringify(result?.data, null, 2));
-      } catch (e) {
-        console.error('[ERROR] Failed to send reply:', e.message, e.response?.data || '');
-        if (e.response?.data) {
-          console.error('[ERROR_DETAIL]', JSON.stringify(e.response.data, null, 2));
-        }
-      }
+    messageQueue.add(sessionKey, {
+      messageId,
+      chatId,
+      chatType,
+      threadId,
+      rootId,
+      parentId,
+      text: messageText,
+      originalText: text || '[User sent an image]',  // Keep original text for topic detection
+      attachments,
+      senderLabel,
+      timestamp: Date.now()
     });
   } catch (e) {
     console.error('[ERROR] handleMessageEvent:', e);
