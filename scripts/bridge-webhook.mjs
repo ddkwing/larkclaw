@@ -32,6 +32,9 @@ const ENABLE_REACTION = process.env.LARK_ENABLE_REACTION === 'true'; // Default:
 const BATCH_WINDOW_MS = Number(process.env.LARK_BATCH_WINDOW_MS || 1000); // Batch time window
 const MAX_BATCH_SIZE = Number(process.env.LARK_MAX_BATCH_SIZE || 5); // Max messages per batch
 
+// Special control messages that should not trigger responses
+const CONTROL_MESSAGES = new Set(['NO', 'NO_REPLY', 'HEARTBEAT_OK']);
+
 // ─── Message Queue & Batch Processing ────────────────────────────
 
 class MessageQueue {
@@ -106,27 +109,113 @@ class MessageQueue {
 
 const messageQueue = new MessageQueue();
 
+// ─── Message Formatting ──────────────────────────────────────────
+
+/**
+ * Format a single message with JSON metadata + content
+ * @param {Object} msg - Message object
+ * @param {Object} rawEvent - Lark raw event object
+ * @returns {string} Formatted message string
+ */
+function formatMessage(msg, rawEvent) {
+  // Get create time and format as ISO 8601 in UTC+8 timezone
+  const createTimeMs = rawEvent?.message?.create_time || String(msg.timestamp);
+  const date = new Date(parseInt(createTimeMs));
+
+  // Convert to UTC+8 (Asia/Shanghai)
+  const utc8Date = new Date(date.getTime() + (8 * 60 * 60 * 1000));
+
+  // Format: yyyy-MM-DDThh:mm:ss+08:00 (ISO 8601)
+  const year = utc8Date.getUTCFullYear();
+  const month = String(utc8Date.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(utc8Date.getUTCDate()).padStart(2, '0');
+  const hours = String(utc8Date.getUTCHours()).padStart(2, '0');
+  const minutes = String(utc8Date.getUTCMinutes()).padStart(2, '0');
+  const seconds = String(utc8Date.getUTCSeconds()).padStart(2, '0');
+  const createTimeStr = `${year}-${month}-${day}T${hours}:${minutes}:${seconds}+08:00`;
+
+  // Build JSON metadata (only 5 fields)
+  const metadata = {
+    message_id: msg.messageId,
+    create_time: createTimeStr,
+    root_id: msg.rootId || '',
+    parent_id: msg.parentId || '',
+    thread_id: msg.threadId || ''
+  };
+
+  // Compact JSON (no formatting)
+  const metadataLine = JSON.stringify(metadata);
+
+  // Message content (already includes sender info like [TX]: ...)
+  const content = msg.text;
+
+  return `${metadataLine}\n${content}`;
+}
+
+/**
+ * Combine multiple messages with 2 blank lines between them
+ * @param {Array} batch - Message batch
+ * @returns {string} Combined message string
+ */
+function combineBatchMessages(batch) {
+  if (batch.length === 0) return '';
+
+  if (batch.length === 1) {
+    // Single message
+    return formatMessage(batch[0], batch[0].rawEvent);
+  }
+
+  // Multiple messages, separated by 2 blank lines (3 newlines)
+  return batch
+    .map(msg => formatMessage(msg, msg.rawEvent))
+    .join('\n\n\n');
+}
+
+/**
+ * Parse OpenClaw reply to extract target message_id
+ * Format: @REPLY_TO: <message_id>\n<content>
+ * @param {string} reply - OpenClaw reply text
+ * @param {Array} batch - Message batch
+ * @returns {{ targetMessageId: string, content: string }}
+ */
+function parseReplyTarget(reply, batch) {
+  // Match @REPLY_TO: <message_id>
+  const match = reply.match(/^@REPLY_TO:\s*(\S+)\s*\n([\s\S]*)$/);
+
+  if (match) {
+    const targetId = match[1];
+    const content = match[2].trim();
+
+    // Validate message_id is in batch
+    const targetMsg = batch.find(msg => msg.messageId === targetId);
+    if (targetMsg) {
+      console.log(`[BATCH] Target message specified: ${targetId}`);
+      return { targetMessageId: targetId, content };
+    } else {
+      console.warn(`[BATCH] Invalid message_id: ${targetId}, using last message`);
+    }
+  }
+
+  // Default: use last message
+  return {
+    targetMessageId: batch[batch.length - 1].messageId,
+    content: reply
+  };
+}
+
 // ─── Batch Message Processor ─────────────────────────────────────
 
 async function processBatchedMessages(sessionKey, batch) {
   if (batch.length === 0) return;
 
-  // Combine messages into one
-  const combinedMessage = batch.length === 1
-    ? batch[0].text
-    : batch.map(msg => {
-        const prefix = msg.chatType === 'group' ? msg.senderLabel : '';
-        const timestamp = new Date(msg.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-        return prefix
-          ? `[${timestamp}] ${prefix}: ${msg.text}`
-          : `[${timestamp}] ${msg.text}`;
-      }).join('\n');
+  // Combine messages using new format (JSON metadata + content)
+  const combinedMessage = combineBatchMessages(batch);
 
   // Collect all attachments
   const allAttachments = batch.flatMap(msg => msg.attachments || []);
 
   console.log(`[BATCH] Combined ${batch.length} messages into one (${combinedMessage.length} chars, ${allAttachments.length} attachments)`);
-  console.log(`[BATCH] Preview: ${combinedMessage.substring(0, 100)}...`);
+  console.log(`[BATCH] First 200 chars:\n${combinedMessage.substring(0, 200)}...`);
 
   let reply = '';
   try {
@@ -142,43 +231,58 @@ async function processBatchedMessages(sessionKey, batch) {
   }
 
   // Check if we should send reply
-  if (!reply || reply === 'NO' || reply === 'NO_REPLY' || reply === 'HEARTBEAT_OK') {
-    console.log('[BATCH] Not sending reply (NO/NO_REPLY/HEARTBEAT_OK/empty)');
+  if (!reply || CONTROL_MESSAGES.has(reply)) {
+    console.log('[BATCH] Not sending reply (control message or empty)');
     return;
   }
 
-  // Send reply to the last message in batch
-  const lastMsg = batch[batch.length - 1];
+  // Parse reply target (support @REPLY_TO: <message_id>)
+  const { targetMessageId, content } = parseReplyTarget(reply, batch);
+
+  // Find target message
+  const targetMsg = batch.find(msg => msg.messageId === targetMessageId);
+  if (!targetMsg) {
+    console.error('[BATCH] Target message not found:', targetMessageId);
+    return;
+  }
+
   try {
-    console.log(`[BATCH] Sending reply to last message: ${lastMsg.messageId}`);
+    console.log(`[BATCH] Sending reply to message: ${targetMsg.messageId}`);
 
     const replyData = {
       msg_type: 'text',
-      content: JSON.stringify({ text: reply })
+      content: JSON.stringify({ text: content })
     };
 
-    // Smart thread decision:
+    // Thread decision:
     // 1. If already in a thread → continue in thread
-    // 2. If not in thread, not replying to a message, and is a "new topic" → create thread
-    // 3. Otherwise → simple reply
-    
-    const originalText = lastMsg.originalText || lastMsg.text;
-    
-    if (lastMsg.threadId) {
+    // 2. If message has parentId (is a reply) → simple reply
+    // 3. Otherwise (original message) → check length
+    //    - Long message (>40 chars) → create new thread
+    //    - Short message (≤40 chars) → simple reply
+
+    if (targetMsg.threadId) {
       // Already in thread, continue the thread
       replyData.reply_in_thread = true;
-      console.log('[THREAD] Continuing existing thread:', lastMsg.threadId);
-    } else if (!lastMsg.rootId && !lastMsg.parentId && isNewTopic(originalText)) {
-      // Not in thread, not a reply, and is a new topic → create new thread
-      replyData.reply_in_thread = true;
-      console.log('[THREAD] Creating new thread for new topic (text preview:', originalText.substring(0, 50), ')');
+      console.log('[THREAD] Continuing existing thread:', targetMsg.threadId);
+    } else if (targetMsg.parentId) {
+      // Message is a reply to another message, simple reply
+      console.log('[THREAD] Simple reply (message has parentId)');
     } else {
-      // Simple reply without thread
-      console.log('[THREAD] Simple reply (no thread)');
+      // Original message - check length
+      const originalText = targetMsg.originalText || targetMsg.text;
+      if (originalText && originalText.length > 40) {
+        // Long message, create new thread
+        replyData.reply_in_thread = true;
+        console.log('[THREAD] Creating new thread for long message (', originalText.length, 'chars)');
+      } else {
+        // Short message, simple reply
+        console.log('[THREAD] Simple reply for short message (', originalText?.length || 0, 'chars)');
+      }
     }
 
     const result = await client.im.v1.message.reply({
-      path: { message_id: lastMsg.messageId },
+      path: { message_id: targetMsg.messageId },
       data: replyData
     });
 
@@ -679,44 +783,6 @@ async function askOpenClaw({ message, attachments, sessionKey, rawEvent }) {
   });
 }
 
-// ─── Group chat intelligence ─────────────────────────────────────
-
-function shouldRespondInGroup(text) {
-  // Only filter out special control messages
-  if (text === 'NO' || text === 'NO_REPLY' || text === 'HEARTBEAT_OK') {
-    return false;
-  }
-  // Respond to all other messages in group chat
-  return true;
-}
-
-// ─── New Topic Detection ─────────────────────────────────────────
-
-function isNewTopic(text) {
-  // Criteria for "new topic" that should start a thread:
-
-  // 1. Long message (>150 chars) - likely a detailed question or request
-  if (text.length > 150) return true;
-
-  // 2. Contains question marker
-  if (/[？?]/.test(text)) return true;
-
-  // 3. Contains code block
-  if (/```/.test(text)) return true;
-
-  // 4. Contains URL/link
-  if (/https?:\/\//.test(text)) return true;
-
-  // 5. Starts with request/task keywords
-  if (/^(帮我|帮忙|请|麻烦|能否|可以|需要|想要|help me|please|could you|can you)/i.test(text)) return true;
-
-  // 6. Action verbs (analysis, summarize, write, etc.)
-  const actionVerbs = ['分析', '总结', '解释', '写', '改', '修', '查', '排查', '对比', '翻译', '生成', '创建'];
-  if (actionVerbs.some(v => text.includes(v))) return true;
-
-  return false;
-}
-
 // ─── Message handler ─────────────────────────────────────────────
 
 async function handleMessageEvent(event) {
@@ -845,7 +911,10 @@ async function handleMessageEvent(event) {
       }
 
       // For images, always respond if there's an image
-      if (images.length === 0 && (!text || !shouldRespondInGroup(text, mentions))) return;
+      // For text, filter out special control messages
+      if (images.length === 0 && (!text || CONTROL_MESSAGES.has(text))) {
+        return;
+      }
     }
 
     // Build sessionKey for this chat
@@ -887,7 +956,8 @@ async function handleMessageEvent(event) {
       originalText: text || '[User sent an image]',  // Keep original text for topic detection
       attachments,
       senderLabel,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      rawEvent: event  // Save raw event for metadata extraction
     });
   } catch (e) {
     console.error('[ERROR] handleMessageEvent:', e);
