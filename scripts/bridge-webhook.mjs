@@ -681,15 +681,13 @@ async function askOpenClaw({ message, attachments, sessionKey, rawEvent }) {
 
 // ─── Group chat intelligence ─────────────────────────────────────
 
-function shouldRespondInGroup(text, mentions) {
-  if (mentions.length > 0) return true;
-  const t = text.toLowerCase();
-  if (/[？?]$/.test(text)) return true;
-  if (/\b(why|how|what|when|where|who|help|please|can you)\b/.test(t)) return true;
-  const verbs = ['帮', '麻烦', '请', '能否', '可以', '解释', '看看', '排查', '分析', '总结', '写', '改', '修', '查', '对比', '翻译'];
-  if (verbs.some(k => text.includes(k))) return true;
-  if (/^(claw|bot|assistant|助手|智能体)[\s,:，：]/i.test(text)) return true;
-  return false;
+function shouldRespondInGroup(text) {
+  // Only filter out special control messages
+  if (text === 'NO' || text === 'NO_REPLY' || text === 'HEARTBEAT_OK') {
+    return false;
+  }
+  // Respond to all other messages in group chat
+  return true;
 }
 
 // ─── New Topic Detection ─────────────────────────────────────────
