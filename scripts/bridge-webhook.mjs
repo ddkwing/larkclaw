@@ -142,8 +142,8 @@ async function processBatchedMessages(sessionKey, batch) {
   }
 
   // Check if we should send reply
-  if (!reply || reply === 'NO_REPLY' || reply === 'HEARTBEAT_OK') {
-    console.log('[BATCH] Not sending reply (NO_REPLY/HEARTBEAT_OK/empty)');
+  if (!reply || reply === 'NO' || reply === 'NO_REPLY' || reply === 'HEARTBEAT_OK') {
+    console.log('[BATCH] Not sending reply (NO/NO_REPLY/HEARTBEAT_OK/empty)');
     return;
   }
 
@@ -391,6 +391,176 @@ function parsePostContent(content) {
   return { texts, imageKeys };
 }
 
+// ─── Extract text from card message ──────────────────────────────
+
+function extractCardText(cardContent) {
+  const parts = [];
+
+  try {
+    // Handle template card with config
+    if (cardContent.config) {
+      parts.push('[Card with config]');
+    }
+
+    // Extract header title
+    if (cardContent.header?.title) {
+      const title = cardContent.header.title.content || cardContent.header.title.text || cardContent.header.title;
+      if (typeof title === 'string') {
+        parts.push(`Title: ${title}`);
+      }
+    }
+
+    // Extract header template (subtitle)
+    if (cardContent.header?.template) {
+      parts.push(`Template: ${cardContent.header.template}`);
+    }
+
+    // Extract elements (can be nested array)
+    if (Array.isArray(cardContent.elements)) {
+      for (const element of cardContent.elements) {
+        // Handle nested array structure
+        if (Array.isArray(element)) {
+          for (const subElement of element) {
+            const text = extractElementText(subElement);
+            if (text) parts.push(text);
+          }
+        } else {
+          const text = extractElementText(element);
+          if (text) parts.push(text);
+        }
+      }
+    }
+
+    // Extract card_link
+    if (cardContent.card_link?.url) {
+      parts.push(`Link: ${cardContent.card_link.url}`);
+    }
+
+    // If no structured data found, try to stringify key info
+    if (parts.length === 0) {
+      // Try to find any text-like fields at top level
+      for (const [key, value] of Object.entries(cardContent)) {
+        if (typeof value === 'string' && value.length > 0 && value.length < 500) {
+          parts.push(`${key}: ${value}`);
+        }
+      }
+    }
+  } catch (e) {
+    console.error('[ERROR] Card text extraction error:', e.message);
+  }
+
+  // If still no content, provide a compact JSON representation
+  if (parts.length === 0) {
+    const compactJson = JSON.stringify(cardContent, null, 2);
+    if (compactJson.length < 1000) {
+      return `[Card]\n${compactJson}`;
+    } else {
+      // Too long, just show structure
+      return `[Card] Fields: ${Object.keys(cardContent).join(', ')}`;
+    }
+  }
+
+  return `[Card]\n${parts.join('\n')}`;
+}
+
+function extractElementText(element) {
+  if (!element || typeof element !== 'object') return '';
+
+  const tag = element.tag;
+
+  // Text element with direct text property (common in Sentry cards)
+  if (tag === 'text' && typeof element.text === 'string') {
+    return element.text;
+  }
+
+  // Link element
+  if (tag === 'a') {
+    const linkText = element.text || element.href || '';
+    if (element.href && linkText !== element.href) {
+      return `${linkText} (${element.href})`;
+    }
+    return linkText;
+  }
+
+  // Plain text or lark_md with nested content
+  if (element.text?.content) {
+    return element.text.content;
+  }
+
+  // Direct text property (fallback)
+  if (typeof element.text === 'string') {
+    return element.text;
+  }
+
+  // Content property (for markdown, plain_text, etc.)
+  if (element.content && typeof element.content === 'string') {
+    return element.content;
+  }
+
+  // Markdown element
+  if (tag === 'markdown' || tag === 'md') {
+    return element.content || '';
+  }
+
+  // Div with text
+  if (tag === 'div') {
+    if (element.text) {
+      if (typeof element.text === 'string') return element.text;
+      if (element.text.content) return element.text.content;
+    }
+    // Div may have fields
+    if (element.fields) {
+      return element.fields.map(f => {
+        if (f.text?.content) return f.text.content;
+        if (typeof f.text === 'string') return f.text;
+        return '';
+      }).filter(Boolean).join(' | ');
+    }
+  }
+
+  // Note element
+  if (tag === 'note' && element.elements) {
+    return element.elements.map(extractElementText).filter(Boolean).join(' ');
+  }
+
+  // Action (button) - extract label
+  if (tag === 'action' && element.actions) {
+    const labels = element.actions
+      .map(a => a.text?.content || a.text)
+      .filter(Boolean);
+    if (labels.length > 0) {
+      return `[Buttons]: ${labels.join(', ')}`;
+    }
+  }
+
+  // Column set
+  if (tag === 'column_set' && element.columns) {
+    return element.columns.map(col =>
+      extractElementText(col)
+    ).filter(Boolean).join(' | ');
+  }
+
+  // Column
+  if (tag === 'column' && element.elements) {
+    return element.elements.map(extractElementText).filter(Boolean).join('\n');
+  }
+
+  // HR (separator) - ignore
+  if (tag === 'hr') return '';
+
+  // Recursively handle nested elements
+  if (Array.isArray(element.fields)) {
+    return element.fields.map(extractElementText).filter(Boolean).join('\n');
+  }
+
+  // Generic elements array
+  if (Array.isArray(element.elements)) {
+    return element.elements.map(extractElementText).filter(Boolean).join('\n');
+  }
+
+  return '';
+}
+
 // ─── Dedup ───────────────────────────────────────────────────────
 
 const seen = new Map();
@@ -526,26 +696,26 @@ function shouldRespondInGroup(text, mentions) {
 
 function isNewTopic(text) {
   // Criteria for "new topic" that should start a thread:
-  
+
   // 1. Long message (>150 chars) - likely a detailed question or request
   if (text.length > 150) return true;
-  
+
   // 2. Contains question marker
   if (/[？?]/.test(text)) return true;
-  
+
   // 3. Contains code block
   if (/```/.test(text)) return true;
-  
+
   // 4. Contains URL/link
   if (/https?:\/\//.test(text)) return true;
-  
+
   // 5. Starts with request/task keywords
   if (/^(帮我|帮忙|请|麻烦|能否|可以|需要|想要|help me|please|could you|can you)/i.test(text)) return true;
-  
+
   // 6. Action verbs (analysis, summarize, write, etc.)
   const actionVerbs = ['分析', '总结', '解释', '写', '改', '修', '查', '排查', '对比', '翻译', '生成', '创建'];
   if (actionVerbs.some(v => text.includes(v))) return true;
-  
+
   return false;
 }
 
@@ -566,14 +736,14 @@ async function handleMessageEvent(event) {
     // Extract sender information
     const senderOpenId = sender?.sender_id?.open_id || 'unknown';
     const senderUserId = sender?.sender_id?.user_id || '';
-    const senderType = sender?.sender_type || '';
 
     if (!chatId) return;
     if (isDuplicate(messageId)) return;
 
-    // IMPORTANT: Ignore messages sent by the bot itself to prevent infinite loops
-    if (senderType === 'app' || senderOpenId === APP_ID) {
-      console.log('[SKIP] Ignoring message from bot itself:', messageId);
+    // IMPORTANT: Ignore messages sent by this bot itself to prevent infinite loops
+    // Allow messages from other bots
+    if (senderOpenId === APP_ID) {
+      console.log('[SKIP] Ignoring message from this bot (self):', messageId);
       return;
     }
 
@@ -636,7 +806,19 @@ async function handleMessageEvent(event) {
         console.error('[ERROR] Image parse error:', e.message);
       }
       text = '[User sent an image]';
-      
+
+    } else if (messageType === 'interactive') {
+      // Card message - extract text content
+      try {
+        const cardContent = JSON.parse(message.content || '{}');
+        console.log('[CARD] Raw card structure:', JSON.stringify(cardContent, null, 2));
+        text = extractCardText(cardContent);
+        console.log('[CARD] Extracted text from card:', text);
+      } catch (e) {
+        console.error('[ERROR] Card parse error:', e.message);
+        text = '[User sent a card message - parse error]';
+      }
+
     } else {
       // Unsupported message type
       console.log('[SKIP] Unsupported message type:', messageType);
@@ -652,19 +834,31 @@ async function handleMessageEvent(event) {
     // Group chat: check if we should respond
     if (chatType === 'group') {
       const mentions = Array.isArray(message?.mentions) ? message.mentions : [];
-      text = text.replace(/@_user_\d+\s*/g, '').trim();
+
+      // Replace @mention placeholders with @{user_id} format
+      if (mentions.length > 0) {
+        let processedText = text;
+        mentions.forEach((mention, index) => {
+          const placeholder = `@_user_${index + 1}`;
+          const userId = mention.id?.user_id || mention.id?.open_id || 'unknown';
+          processedText = processedText.replace(placeholder, `@{${userId}}`);
+        });
+        text = processedText;
+      }
+
       // For images, always respond if there's an image
       if (images.length === 0 && (!text || !shouldRespondInGroup(text, mentions))) return;
     }
 
-    // Build sessionKey - use same session for all messages in a chat (threads share context)
+    // Build sessionKey for this chat
     const sessionKey = `lark:${chatId}`;
 
     // Build message and attachments for OpenClaw
     // message must be a string, images go in attachments
     let messageText = text || '[User sent an image]';
-    
-    // Add sender prefix for group chats (not for p2p)
+
+    // For group chats, we keep the sender prefix for OpenClaw context
+    // (even though we're batching per-sender now)
     if (chatType === 'group') {
       const senderLabel = userInfo.isOwner ? 'TX' : (userInfo.userId || userInfo.name);
       messageText = `[${senderLabel}]: ${messageText}`;
@@ -792,7 +986,7 @@ server.listen(WEBHOOK_PORT, '0.0.0.0', () => {
   console.log(`[OK] Lark webhook bridge started`);
   console.log(`    App ID:    ${APP_ID}`);
   console.log(`    Port:      ${WEBHOOK_PORT}`);
-  console.log(`    Supported: text, post (rich text), image`);
+  console.log(`    Supported: text, post (rich text), image, card`);
   console.log(`    Endpoint:  http://YOUR_IP:${WEBHOOK_PORT}/webhook`);
   console.log(`    Health:    http://YOUR_IP:${WEBHOOK_PORT}/health`);
 });
