@@ -42,7 +42,7 @@ const OPENCLAW_AGENT_ID = process.env.OPENCLAW_AGENT_ID || 'main';
 const WEBHOOK_PORT = Number(process.env.WEBHOOK_PORT || 3000);
 const VERIFICATION_TOKEN = process.env.LARK_VERIFICATION_TOKEN || '';
 const ENCRYPT_KEY = process.env.LARK_ENCRYPT_KEY || '';
-const OWNER_USER_ID = process.env.LARK_OWNER_USER_ID || 'tx'; // TX's user_id
+const OWNER_USER_ID = process.env.LARK_OWNER_USER_ID; 
 const ENABLE_REACTION = process.env.LARK_ENABLE_REACTION === 'true'; // Default: false
 const BATCH_WINDOW_MS = Number(process.env.LARK_BATCH_WINDOW_MS || 1000); // Batch time window
 const MAX_BATCH_SIZE = Number(process.env.LARK_MAX_BATCH_SIZE || 5); // Max messages per batch

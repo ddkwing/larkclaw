@@ -66,7 +66,7 @@ See [.env.example](.env.example) for all available options.
 | `LARK_ENABLE_REACTION` | No | `false` | Add emoji reaction on message receipt |
 | `LARK_ENCRYPT_KEY` | No | - | Encryption key if enabled in Lark |
 | `LARK_VERIFICATION_TOKEN` | No | - | Verification token for webhook |
-| `LARK_OWNER_USER_ID` | No | `tx` | User ID of the bot owner |
+| `LARK_OWNER_USER_ID` | No | - | User ID of the bot owner |
 | `OPENCLAW_CONFIG_PATH` | No | `~/.openclaw/openclaw.json` | Path to OpenClaw config |
 | `OPENCLAW_AGENT_ID` | No | `main` | Agent to route messages to |
 
