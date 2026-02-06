@@ -304,13 +304,17 @@ async function processBatchedMessages(sessionKey, batch) {
     }
 
     // Thread decision:
-    // 1. If already in a thread → continue in thread
-    // 2. If message has parentId (is a reply) → simple reply
-    // 3. Otherwise (original message) → check length
+    // 1. If chat is p2p (private chat) → always simple reply
+    // 2. If already in a thread → continue in thread
+    // 3. If message has parentId (is a reply) → simple reply
+    // 4. Otherwise (original message) → check length
     //    - Long message (>40 chars) → create new thread
     //    - Short message (≤40 chars) → simple reply
 
-    if (targetMsg.threadId) {
+    if (targetMsg.chatType === 'p2p') {
+      // Private chat, always simple reply
+      log('[THREAD] Simple reply (p2p chat)');
+    } else if (targetMsg.threadId) {
       // Already in thread, continue the thread
       replyData.reply_in_thread = true;
       log('[THREAD] Continuing existing thread:', targetMsg.threadId);
@@ -885,15 +889,27 @@ class GatewayConnection {
 
       if (p.stream === 'assistant') {
         const d = p.data || {};
-        if (typeof d.text === 'string') callback.buffer = d.text;
-        else if (typeof d.delta === 'string') callback.buffer += d.delta;
+        if (typeof d.text === 'string') {
+          log('[STREAM_CHUNK] Got text:', JSON.stringify(d.text), '| buffer before:', JSON.stringify(callback.buffer));
+          callback.buffer = d.text;
+          log('[STREAM_CHUNK] Buffer after text:', JSON.stringify(callback.buffer));
+        }
+        else if (typeof d.delta === 'string') {
+          log('[STREAM_CHUNK] Got delta:', JSON.stringify(d.delta), '| buffer before:', JSON.stringify(callback.buffer));
+          callback.buffer += d.delta;
+          log('[STREAM_CHUNK] Buffer after delta:', JSON.stringify(callback.buffer));
+        }
         return;
       }
 
       if (p.stream === 'lifecycle') {
         if (p.data?.phase === 'end') {
           this.runIdCallbacks.delete(p.runId);
-          callback.resolve(callback.buffer.trim());
+          const rawBuffer = callback.buffer;
+          const trimmedBuffer = rawBuffer.trim();
+          log('[OPENCLAW_REPLY_DEBUG] Raw buffer length:', rawBuffer.length, 'Raw:', JSON.stringify(rawBuffer));
+          log('[OPENCLAW_REPLY_DEBUG] Trimmed:', JSON.stringify(trimmedBuffer));
+          callback.resolve(trimmedBuffer);
         }
         if (p.data?.phase === 'error') {
           this.runIdCallbacks.delete(p.runId);
