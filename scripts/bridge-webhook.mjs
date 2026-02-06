@@ -17,6 +17,21 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { isLarkIP } from './lark-ip-whitelist.js';
+import { uploadImage, parseMedia } from './send-image-helper.mjs';
+
+// ─── Logging Helpers ─────────────────────────────────────────────
+
+function log(...args) {
+  const now = new Date();
+  const timestamp = now.toISOString().replace('T', ' ').substring(0, 23);
+  console.log(`[${timestamp}]`, ...args);
+}
+
+function logError(...args) {
+  const now = new Date();
+  const timestamp = now.toISOString().replace('T', ' ').substring(0, 23);
+  console.error(`[${timestamp}]`, ...args);
+}
 
 // ─── Config ──────────────────────────────────────────────────────
 
@@ -54,7 +69,7 @@ class MessageQueue {
     const queue = this.queues.get(sessionKey);
     queue.messages.push(messageData);
 
-    console.log(`[QUEUE] Added message to ${sessionKey}, queue size: ${queue.messages.length}`);
+    log(`[QUEUE] Added message to ${sessionKey}, queue size: ${queue.messages.length}`);
 
     // Clear existing timer
     if (queue.timer) {
@@ -63,7 +78,7 @@ class MessageQueue {
 
     // Process immediately if batch is full
     if (queue.messages.length >= MAX_BATCH_SIZE) {
-      console.log(`[QUEUE] Batch full (${MAX_BATCH_SIZE}), processing immediately`);
+      log(`[QUEUE] Batch full (${MAX_BATCH_SIZE}), processing immediately`);
       this.processBatch(sessionKey);
     } else {
       // Set timer to process after window
@@ -87,18 +102,18 @@ class MessageQueue {
       queue.timer = null;
     }
 
-    console.log(`[QUEUE] Processing batch for ${sessionKey}, ${batch.length} messages`);
+    log(`[QUEUE] Processing batch for ${sessionKey}, ${batch.length} messages`);
 
     try {
       await processBatchedMessages(sessionKey, batch);
     } catch (e) {
-      console.error(`[QUEUE] Error processing batch:`, e.message);
+      logError(`[QUEUE] Error processing batch:`, e.message);
     } finally {
       queue.processing = false;
 
       // Process next batch if more messages arrived
       if (queue.messages.length > 0) {
-        console.log(`[QUEUE] More messages queued, scheduling next batch`);
+        log(`[QUEUE] More messages queued, scheduling next batch`);
         queue.timer = setTimeout(() => {
           this.processBatch(sessionKey);
         }, BATCH_WINDOW_MS);
@@ -134,9 +149,11 @@ function formatMessage(msg, rawEvent) {
   const seconds = String(utc8Date.getUTCSeconds()).padStart(2, '0');
   const createTimeStr = `${year}-${month}-${day}T${hours}:${minutes}:${seconds}+08:00`;
 
-  // Build JSON metadata (only 5 fields)
+  // Build JSON metadata (7 fields)
   const metadata = {
     message_id: msg.messageId,
+    chat_type: msg.chatType || '',
+    open_id: rawEvent?.sender?.sender_id?.open_id || '',
     create_time: createTimeStr,
     root_id: msg.rootId || '',
     parent_id: msg.parentId || '',
@@ -189,10 +206,10 @@ function parseReplyTarget(reply, batch) {
     // Validate message_id is in batch
     const targetMsg = batch.find(msg => msg.messageId === targetId);
     if (targetMsg) {
-      console.log(`[BATCH] Target message specified: ${targetId}`);
+      log(`[BATCH] Target message specified: ${targetId}`);
       return { targetMessageId: targetId, content };
     } else {
-      console.warn(`[BATCH] Invalid message_id: ${targetId}, using last message`);
+      log(`[BATCH] Invalid message_id: ${targetId}, using last message`);
     }
   }
 
@@ -214,8 +231,8 @@ async function processBatchedMessages(sessionKey, batch) {
   // Collect all attachments
   const allAttachments = batch.flatMap(msg => msg.attachments || []);
 
-  console.log(`[BATCH] Combined ${batch.length} messages into one (${combinedMessage.length} chars, ${allAttachments.length} attachments)`);
-  console.log(`[BATCH] First 200 chars:\n${combinedMessage.substring(0, 200)}...`);
+  log(`[BATCH] Combined ${batch.length} messages into one (${combinedMessage.length} chars, ${allAttachments.length} attachments)`);
+  log(`[BATCH] First 200 chars:\n${combinedMessage.substring(0, 200)}...`);
 
   let reply = '';
   try {
@@ -224,15 +241,15 @@ async function processBatchedMessages(sessionKey, batch) {
       attachments: allAttachments,
       sessionKey
     });
-    console.log('[BATCH] Got reply:', reply ? reply.substring(0, 100) : '(empty)');
+    log('[BATCH] Got reply:', reply ? reply.substring(0, 100) : '(empty)');
   } catch (e) {
     reply = `(System error) ${e?.message || String(e)}`;
-    console.error('[BATCH] askOpenClaw failed:', e.message);
+    logError('[BATCH] askOpenClaw failed:', e.message);
   }
 
   // Check if we should send reply
   if (!reply || CONTROL_MESSAGES.has(reply)) {
-    console.log('[BATCH] Not sending reply (control message or empty)');
+    log('[BATCH] Not sending reply (control message or empty)');
     return;
   }
 
@@ -242,17 +259,49 @@ async function processBatchedMessages(sessionKey, batch) {
   // Find target message
   const targetMsg = batch.find(msg => msg.messageId === targetMessageId);
   if (!targetMsg) {
-    console.error('[BATCH] Target message not found:', targetMessageId);
+    logError('[BATCH] Target message not found:', targetMessageId);
     return;
   }
 
   try {
-    console.log(`[BATCH] Sending reply to message: ${targetMsg.messageId}`);
+    log(`[BATCH] Sending reply to message: ${targetMsg.messageId}`);
 
-    const replyData = {
-      msg_type: 'text',
-      content: JSON.stringify({ text: content })
-    };
+    // Check if reply contains media (image)
+    const { text, mediaPath } = parseMedia(content);
+    
+    let replyData;
+    
+    if (mediaPath) {
+      // Upload image and send as image message
+      log('[MEDIA] Detected image:', mediaPath);
+      try {
+        const token = await getTenantToken();
+        if (!token) {
+          throw new Error('Failed to get tenant token');
+        }
+        
+        const imageKey = await uploadImage(mediaPath, token);
+        log('[MEDIA] Uploaded image, key:', imageKey);
+        
+        replyData = {
+          msg_type: 'image',
+          content: JSON.stringify({ image_key: imageKey })
+        };
+      } catch (err) {
+        logError('[MEDIA] Failed to upload image:', err.message);
+        // Fallback to text with error message
+        replyData = {
+          msg_type: 'text',
+          content: JSON.stringify({ text: `${text}\n\n[Failed to send image: ${err.message}]` })
+        };
+      }
+    } else {
+      // Regular text message
+      replyData = {
+        msg_type: 'text',
+        content: JSON.stringify({ text })
+      };
+    }
 
     // Thread decision:
     // 1. If already in a thread → continue in thread
@@ -264,20 +313,20 @@ async function processBatchedMessages(sessionKey, batch) {
     if (targetMsg.threadId) {
       // Already in thread, continue the thread
       replyData.reply_in_thread = true;
-      console.log('[THREAD] Continuing existing thread:', targetMsg.threadId);
+      log('[THREAD] Continuing existing thread:', targetMsg.threadId);
     } else if (targetMsg.parentId) {
       // Message is a reply to another message, simple reply
-      console.log('[THREAD] Simple reply (message has parentId)');
+      log('[THREAD] Simple reply (message has parentId)');
     } else {
       // Original message - check length
       const originalText = targetMsg.originalText || targetMsg.text;
       if (originalText && originalText.length > 40) {
         // Long message, create new thread
         replyData.reply_in_thread = true;
-        console.log('[THREAD] Creating new thread for long message (', originalText.length, 'chars)');
+        log('[THREAD] Creating new thread for long message (', originalText.length, 'chars)');
       } else {
         // Short message, simple reply
-        console.log('[THREAD] Simple reply for short message (', originalText?.length || 0, 'chars)');
+        log('[THREAD] Simple reply for short message (', originalText?.length || 0, 'chars)');
       }
     }
 
@@ -286,9 +335,9 @@ async function processBatchedMessages(sessionKey, batch) {
       data: replyData
     });
 
-    console.log('[BATCH] Reply sent:', result?.data?.message_id);
+    log('[BATCH] Reply sent:', result?.data?.message_id);
   } catch (e) {
-    console.error('[BATCH] Failed to send reply:', e.message, e.response?.data || '');
+    logError('[BATCH] Failed to send reply:', e.message, e.response?.data || '');
   }
 }
 
@@ -301,12 +350,12 @@ function resolve(p) {
 function mustRead(filePath, label) {
   const resolved = resolve(filePath);
   if (!fs.existsSync(resolved)) {
-    console.error(`[FATAL] ${label} not found: ${resolved}`);
+    logError(`[FATAL] ${label} not found: ${resolved}`);
     process.exit(1);
   }
   const val = fs.readFileSync(resolved, 'utf8').trim();
   if (!val) {
-    console.error(`[FATAL] ${label} is empty: ${resolved}`);
+    logError(`[FATAL] ${label} is empty: ${resolved}`);
     process.exit(1);
   }
   return val;
@@ -317,12 +366,12 @@ const uuid = () => crypto.randomUUID();
 // ─── Load secrets & config ───────────────────────────────────────
 
 if (!APP_ID) {
-  console.error('[FATAL] LARK_APP_ID environment variable is required');
+  logError('[FATAL] LARK_APP_ID environment variable is required');
   process.exit(1);
 }
 
 if (!APP_SECRET) {
-  console.error('[FATAL] LARK_APP_SECRET environment variable is required');
+  logError('[FATAL] LARK_APP_SECRET environment variable is required');
   process.exit(1);
 }
 
@@ -334,7 +383,7 @@ try {
   if (fs.existsSync(legacyPath)) {
     clawdConfig = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
   } else {
-    console.error('[FATAL] OpenClaw config not found');
+    logError('[FATAL] OpenClaw config not found');
     process.exit(1);
   }
 }
@@ -343,7 +392,7 @@ const GATEWAY_PORT = clawdConfig?.gateway?.port || 18789;
 const GATEWAY_TOKEN = clawdConfig?.gateway?.auth?.token;
 
 if (!GATEWAY_TOKEN) {
-  console.error('[FATAL] gateway.auth.token missing in OpenClaw config');
+  logError('[FATAL] gateway.auth.token missing in OpenClaw config');
   process.exit(1);
 }
 
@@ -379,7 +428,7 @@ async function getTenantToken() {
       return tokenCache.token;
     }
   } catch (e) {
-    console.error('[ERROR] Failed to get tenant token:', e.message);
+    logError('[ERROR] Failed to get tenant token:', e.message);
   }
   return null;
 }
@@ -414,12 +463,12 @@ async function getUserInfo(openId, userId) {
       }
     }
   } catch (e) {
-    console.error('[WARN] Failed to fetch user name, using user_id:', e.message);
+    logError('[WARN] Failed to fetch user name, using user_id:', e.message);
   }
   
   const info = { name, isOwner, userId, openId };
   userInfoCache.set(cacheKey, info);
-  console.log('[USER]', userId, '->', name, isOwner ? '(TX)' : '');
+  log('[USER]', userId, '->', name, isOwner ? '(TX)' : '');
   
   return info;
 }
@@ -437,7 +486,7 @@ async function downloadImage(imageKey, messageId) {
     });
     
     if (!res.ok) {
-      console.error('[WARN] Image download failed:', res.status, imageKey);
+      logError('[WARN] Image download failed:', res.status, imageKey);
       return null;
     }
     
@@ -446,7 +495,7 @@ async function downloadImage(imageKey, messageId) {
     const contentType = res.headers.get('content-type') || 'image/png';
     return { base64, contentType };
   } catch (e) {
-    console.error('[ERROR] Image download error:', e.message);
+    logError('[ERROR] Image download error:', e.message);
     return null;
   }
 }
@@ -489,7 +538,7 @@ function parsePostContent(content) {
       }
     }
   } catch (e) {
-    console.error('[ERROR] Post parsing error:', e.message);
+    logError('[ERROR] Post parsing error:', e.message);
   }
   
   return { texts, imageKeys };
@@ -550,7 +599,7 @@ function extractCardText(cardContent) {
       }
     }
   } catch (e) {
-    console.error('[ERROR] Card text extraction error:', e.message);
+    logError('[ERROR] Card text extraction error:', e.message);
   }
 
   // If still no content, provide a compact JSON representation
@@ -695,98 +744,229 @@ function decrypt(encrypt) {
   return JSON.parse(decrypted);
 }
 
-// ─── Talk to OpenClaw Gateway ────────────────────────────────────
+// ─── WebSocket Connection Manager with Auto-Reconnect ────────────
+
+class GatewayConnection {
+  constructor() {
+    this.ws = null;
+    this.connected = false;
+    this.reconnectTimer = null;
+    this.reconnectDelay = 1000; // Start with 1s
+    this.maxReconnectDelay = 30000; // Max 30s
+    this.pendingRequests = new Map(); // id -> { resolve, reject, timeout }
+    this.runIdCallbacks = new Map(); // runId -> { resolve, buffer }
+    this.messageId = 0;
+    
+    this.connect();
+  }
+
+  connect() {
+    if (this.ws) {
+      try { this.ws.close(); } catch {}
+    }
+
+    log('[WS] Connecting to Gateway...');
+    this.ws = new WebSocket(`ws://127.0.0.1:${GATEWAY_PORT}`);
+    
+    this.ws.on('open', () => {
+      log('[WS] Connection opened');
+    });
+
+    this.ws.on('error', (err) => {
+      logError('[WS] Error:', err.message);
+    });
+
+    this.ws.on('close', () => {
+      log('[WS] Connection closed, will reconnect...');
+      this.connected = false;
+      this.scheduleReconnect();
+      
+      // Reject all pending requests
+      for (const [id, { reject, timeout }] of this.pendingRequests) {
+        clearTimeout(timeout);
+        reject(new Error('Connection closed'));
+      }
+      this.pendingRequests.clear();
+    });
+
+    this.ws.on('message', (raw) => {
+      this.handleMessage(raw);
+    });
+  }
+
+  scheduleReconnect() {
+    if (this.reconnectTimer) return;
+    
+    log(`[WS] Reconnecting in ${this.reconnectDelay}ms...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+      // Exponential backoff
+      this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
+    }, this.reconnectDelay);
+  }
+
+  handleMessage(raw) {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+
+    // Connection challenge
+    if (msg.type === 'event' && msg.event === 'connect.challenge') {
+      this.ws.send(JSON.stringify({
+        type: 'req',
+        id: 'connect',
+        method: 'connect',
+        params: {
+          minProtocol: 3,
+          maxProtocol: 3,
+          client: { id: 'gateway-client', version: '0.2.0', platform: 'linux', mode: 'backend' },
+          role: 'operator',
+          scopes: ['operator.read', 'operator.write'],
+          auth: { token: GATEWAY_TOKEN },
+          locale: 'en-US',
+          userAgent: 'lark-openclaw-bridge',
+        },
+      }));
+      return;
+    }
+
+    // Connection success
+    if (msg.type === 'res' && msg.id === 'connect') {
+      if (msg.ok) {
+        log('[WS] Connected successfully');
+        this.connected = true;
+        this.reconnectDelay = 1000; // Reset backoff
+      } else {
+        logError('[WS] Connection failed:', msg.error?.message);
+      }
+      
+      const pending = this.pendingRequests.get('connect');
+      if (pending) {
+        clearTimeout(pending.timeout);
+        this.pendingRequests.delete('connect');
+        if (msg.ok) pending.resolve();
+        else pending.reject(new Error(msg.error?.message || 'connect failed'));
+      }
+      return;
+    }
+
+    // Handle responses to requests
+    if (msg.type === 'res') {
+      const pending = this.pendingRequests.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timeout);
+        this.pendingRequests.delete(msg.id);
+        
+        if (msg.ok) {
+          // For agent requests, store runId
+          if (msg.id.startsWith('agent-') && msg.payload?.runId) {
+            const runId = msg.payload.runId;
+            this.runIdCallbacks.set(runId, {
+              resolve: pending.resolve,
+              buffer: ''
+            });
+          } else {
+            pending.resolve(msg.payload);
+          }
+        } else {
+          pending.reject(new Error(msg.error?.message || 'request failed'));
+        }
+      }
+      return;
+    }
+
+    // Handle agent events
+    if (msg.type === 'event' && msg.event === 'agent') {
+      const p = msg.payload;
+      if (!p || !p.runId) return;
+      
+      const callback = this.runIdCallbacks.get(p.runId);
+      if (!callback) return;
+
+      if (p.stream === 'assistant') {
+        const d = p.data || {};
+        if (typeof d.text === 'string') callback.buffer = d.text;
+        else if (typeof d.delta === 'string') callback.buffer += d.delta;
+        return;
+      }
+
+      if (p.stream === 'lifecycle') {
+        if (p.data?.phase === 'end') {
+          this.runIdCallbacks.delete(p.runId);
+          callback.resolve(callback.buffer.trim());
+        }
+        if (p.data?.phase === 'error') {
+          this.runIdCallbacks.delete(p.runId);
+          callback.reject(new Error(p.data?.message || 'agent error'));
+        }
+      }
+    }
+  }
+
+  async ensureConnected() {
+    if (this.connected) return;
+    
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.pendingRequests.delete('connect');
+        reject(new Error('Connection timeout'));
+      }, 10000);
+      
+      this.pendingRequests.set('connect', { resolve, reject, timeout });
+    });
+  }
+
+  async send(method, params, timeoutMs = 60000) {
+    await this.ensureConnected();
+    
+    const id = method === 'agent' ? `agent-${++this.messageId}` : `${method}-${++this.messageId}`;
+    
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.pendingRequests.delete(id);
+        reject(new Error(`Request timeout: ${method}`));
+      }, timeoutMs);
+      
+      this.pendingRequests.set(id, { resolve, reject, timeout });
+      
+      this.ws.send(JSON.stringify({
+        type: 'req',
+        id,
+        method,
+        params
+      }));
+    });
+  }
+}
+
+// Global connection instance
+const gatewayConn = new GatewayConnection();
+
+// ─── Talk to OpenClaw Gateway (Updated to use persistent connection) ────
 
 async function askOpenClaw({ message, attachments, sessionKey, rawEvent }) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${GATEWAY_PORT}`);
-    let runId = null;
-    let buf = '';
-    const close = () => { try { ws.close(); } catch {} };
+  const agentParams = {
+    message,
+    agentId: OPENCLAW_AGENT_ID,
+    sessionKey,
+    deliver: false,
+    idempotencyKey: uuid(),
+  };
 
-    ws.on('error', (e) => { close(); reject(e); });
+  if (attachments && attachments.length > 0) {
+    agentParams.attachments = attachments;
+  }
 
-    ws.on('message', (raw) => {
-      let msg;
-      try { msg = JSON.parse(raw.toString()); } catch { return; }
-
-      if (msg.type === 'event' && msg.event === 'connect.challenge') {
-        ws.send(JSON.stringify({
-          type: 'req',
-          id: 'connect',
-          method: 'connect',
-          params: {
-            minProtocol: 3,
-            maxProtocol: 3,
-            client: { id: 'gateway-client', version: '0.2.0', platform: 'linux', mode: 'backend' },
-            role: 'operator',
-            scopes: ['operator.read', 'operator.write'],
-            auth: { token: GATEWAY_TOKEN },
-            locale: 'en-US',
-            userAgent: 'lark-openclaw-bridge',
-          },
-        }));
-        return;
-      }
-
-      if (msg.type === 'res' && msg.id === 'connect') {
-        if (!msg.ok) { close(); reject(new Error(msg.error?.message || 'connect failed')); return; }
-
-        // Build agent params
-        const agentParams = {
-          message,  // Must be a string
-          agentId: OPENCLAW_AGENT_ID,
-          sessionKey,
-          deliver: false,
-          idempotencyKey: uuid(),
-        };
-
-        // Add attachments if present (for images)
-        if (attachments && attachments.length > 0) {
-          agentParams.attachments = attachments;
-        }
-
-        // Note: Gateway doesn't support metadata field, removed for compatibility
-
-        ws.send(JSON.stringify({
-          type: 'req',
-          id: 'agent',
-          method: 'agent',
-          params: agentParams,
-        }));
-        return;
-      }
-
-      if (msg.type === 'res' && msg.id === 'agent') {
-        if (!msg.ok) { close(); reject(new Error(msg.error?.message || 'agent error')); return; }
-        if (msg.payload?.runId) runId = msg.payload.runId;
-        return;
-      }
-
-      if (msg.type === 'event' && msg.event === 'agent') {
-        const p = msg.payload;
-        if (!p || (runId && p.runId !== runId)) return;
-
-        if (p.stream === 'assistant') {
-          const d = p.data || {};
-          if (typeof d.text === 'string') buf = d.text;
-          else if (typeof d.delta === 'string') buf += d.delta;
-          return;
-        }
-
-        if (p.stream === 'lifecycle') {
-          if (p.data?.phase === 'end') { close(); resolve(buf.trim()); }
-          if (p.data?.phase === 'error') { close(); reject(new Error(p.data?.message || 'agent error')); }
-        }
-      }
-    });
-  });
+  return gatewayConn.send('agent', agentParams);
 }
 
 // ─── Message handler ─────────────────────────────────────────────
 
 async function handleMessageEvent(event) {
   try {
+    // Log raw event JSON for debugging
+    log('[RAW_EVENT]', JSON.stringify(event, null, 2));
+
     const message = event?.message;
     const sender = event?.sender;
     const chatId = message?.chat_id;
@@ -807,13 +987,13 @@ async function handleMessageEvent(event) {
     // IMPORTANT: Ignore messages sent by this bot itself to prevent infinite loops
     // Allow messages from other bots
     if (senderOpenId === APP_ID) {
-      console.log('[SKIP] Ignoring message from this bot (self):', messageId);
+      log('[SKIP] Ignoring message from this bot (self):', messageId);
       return;
     }
 
     const threadInfo = threadId ? ` thread:${threadId.slice(0, 8)}` : '';
-    console.log('[MSG]', messageType, messageId, 'from', senderOpenId, threadInfo);
-    console.log('[THREAD_DEBUG] rootId:', rootId, 'parentId:', parentId, 'threadId:', threadId);
+    log('[MSG]', messageType, messageId, 'from', senderOpenId, threadInfo);
+    log('[THREAD_DEBUG] rootId:', rootId, 'parentId:', parentId, 'threadId:', threadId);
 
     // Optionally add reaction to acknowledge receipt
     if (ENABLE_REACTION) {
@@ -823,9 +1003,9 @@ async function handleMessageEvent(event) {
             path: { message_id: messageId },
             data: { reaction_type: { emoji_type: 'OnIt' } } // 👌 On it
           });
-          console.log('[REACTION] Added reaction to', messageId);
+          log('[REACTION] Added reaction to', messageId);
         } catch (e) {
-          console.error('[WARN] Failed to add reaction:', e.message, e.response?.data || '');
+          logError('[WARN] Failed to add reaction:', e.message, e.response?.data || '');
         }
       });
     }
@@ -853,7 +1033,7 @@ async function handleMessageEvent(event) {
           images.push(imgData);
         }
       }
-      console.log('[POST] text:', text.substring(0, 50), 'images:', images.length);
+      log('[POST] text:', text.substring(0, 50), 'images:', images.length);
       
     } else if (messageType === 'image') {
       // Single image message
@@ -867,7 +1047,7 @@ async function handleMessageEvent(event) {
           }
         }
       } catch (e) {
-        console.error('[ERROR] Image parse error:', e.message);
+        logError('[ERROR] Image parse error:', e.message);
       }
       text = '[User sent an image]';
 
@@ -875,17 +1055,17 @@ async function handleMessageEvent(event) {
       // Card message - extract text content
       try {
         const cardContent = JSON.parse(message.content || '{}');
-        console.log('[CARD] Raw card structure:', JSON.stringify(cardContent, null, 2));
+        log('[CARD] Raw card structure:', JSON.stringify(cardContent, null, 2));
         text = extractCardText(cardContent);
-        console.log('[CARD] Extracted text from card:', text);
+        log('[CARD] Extracted text from card:', text);
       } catch (e) {
-        console.error('[ERROR] Card parse error:', e.message);
+        logError('[ERROR] Card parse error:', e.message);
         text = '[User sent a card message - parse error]';
       }
 
     } else {
       // Unsupported message type
-      console.log('[SKIP] Unsupported message type:', messageType);
+      log('[SKIP] Unsupported message type:', messageType);
       return;
     }
 
@@ -893,7 +1073,7 @@ async function handleMessageEvent(event) {
 
     // Get sender information (use user_id as primary identifier)
     const userInfo = await getUserInfo(senderOpenId, senderUserId);
-    console.log('[SENDER]', userInfo.userId || senderUserId, userInfo.isOwner ? '(TX)' : '', 'name:', userInfo.name);
+    log('[SENDER]', userInfo.userId || senderUserId, userInfo.isOwner ? '(TX)' : '', 'name:', userInfo.name);
 
     // Group chat: check if we should respond
     if (chatType === 'group') {
@@ -924,12 +1104,9 @@ async function handleMessageEvent(event) {
     // message must be a string, images go in attachments
     let messageText = text || '[User sent an image]';
 
-    // For group chats, we keep the sender prefix for OpenClaw context
-    // (even though we're batching per-sender now)
-    if (chatType === 'group') {
-      const senderLabel = userInfo.isOwner ? 'TX' : (userInfo.userId || userInfo.name);
-      messageText = `[${senderLabel}]: ${messageText}`;
-    }
+    // Add sender prefix for both p2p and group chats
+    const senderLabel = userInfo.isOwner ? 'TX' : (userInfo.userId || userInfo.name);
+    messageText = `[${senderLabel}]: ${messageText}`;
     
     const attachments = images.map(img => ({
       mimeType: img.contentType,
@@ -937,14 +1114,10 @@ async function handleMessageEvent(event) {
     }));
 
     const threadLabel = rootId ? ' [in-thread]' : '';
-    console.log('[MSG_DATA]', chatType, userInfo.isOwner ? '(TX)' : `(${userInfo.name})`, 'text:', messageText.substring(0, 50), 'attachments:', attachments.length, threadLabel);
-    console.log('[SESSION]', sessionKey);
+    log('[MSG_DATA]', chatType, userInfo.isOwner ? '(TX)' : `(${userInfo.name})`, 'text:', messageText.substring(0, 50), 'attachments:', attachments.length, threadLabel);
+    log('[SESSION]', sessionKey);
 
     // Add to message queue for batch processing
-    const senderLabel = chatType === 'group'
-      ? (userInfo.isOwner ? 'TX' : (userInfo.userId || userInfo.name))
-      : '';
-
     messageQueue.add(sessionKey, {
       messageId,
       chatId,
@@ -955,12 +1128,11 @@ async function handleMessageEvent(event) {
       text: messageText,
       originalText: text || '[User sent an image]',  // Keep original text for topic detection
       attachments,
-      senderLabel,
       timestamp: Date.now(),
       rawEvent: event  // Save raw event for metadata extraction
     });
   } catch (e) {
-    console.error('[ERROR] handleMessageEvent:', e);
+    logError('[ERROR] handleMessageEvent:', e);
   }
 }
 
@@ -971,7 +1143,7 @@ const server = http.createServer(async (req, res) => {
   if (req.url !== '/health') {
     const clientIp = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.socket.remoteAddress;
     if (!isLarkIP(clientIp)) {
-      console.warn('[SECURITY] Rejected request from non-Lark IP:', clientIp);
+      log('[SECURITY] Rejected request from non-Lark IP:', clientIp);
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden', message: 'IP not in whitelist' }));
       return;
@@ -1007,17 +1179,17 @@ const server = http.createServer(async (req, res) => {
     try {
       data = decrypt(data.encrypt);
     } catch (e) {
-      console.error('[ERROR] Decryption failed:', e.message);
+      logError('[ERROR] Decryption failed:', e.message);
       res.writeHead(400);
       res.end('Decryption failed');
       return;
     }
   }
 
-  console.log('[EVENT]', data.type || data.header?.event_type || 'unknown');
+  log('[EVENT]', data.type || data.header?.event_type || 'unknown');
 
   if (data.type === 'url_verification') {
-    console.log('[OK] URL verification challenge received');
+    log('[OK] URL verification challenge received');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ challenge: data.challenge }));
     return;
@@ -1051,10 +1223,10 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(WEBHOOK_PORT, '0.0.0.0', () => {
-  console.log(`[OK] Lark webhook bridge started`);
-  console.log(`    App ID:    ${APP_ID}`);
-  console.log(`    Port:      ${WEBHOOK_PORT}`);
-  console.log(`    Supported: text, post (rich text), image, card`);
-  console.log(`    Endpoint:  http://YOUR_IP:${WEBHOOK_PORT}/webhook`);
-  console.log(`    Health:    http://YOUR_IP:${WEBHOOK_PORT}/health`);
+  log(`[OK] Lark webhook bridge started`);
+  log(`    App ID:    ${APP_ID}`);
+  log(`    Port:      ${WEBHOOK_PORT}`);
+  log(`    Supported: text, post (rich text), image, card`);
+  log(`    Endpoint:  http://YOUR_IP:${WEBHOOK_PORT}/webhook`);
+  log(`    Health:    http://YOUR_IP:${WEBHOOK_PORT}/health`);
 });
